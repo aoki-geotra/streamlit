@@ -1513,3 +1513,189 @@ describe("WebsocketConnection FSM fast-path behavior", () => {
     // The test passing without errors verifies the fix works correctly
   })
 })
+
+describe("WebsocketConnection transport fallback", () => {
+  type WsBehavior = "fail" | "open"
+
+  let originalFetch: typeof globalThis.fetch
+  let originalWebSocket: typeof WebSocket
+  let wsBehaviors: WsBehavior[]
+  let wsCount: number
+  let hostConfig: Record<string, unknown>
+  let httpConnectCount: number
+  let client: WebsocketConnection | undefined
+
+  /** WebSocket mock that opens or fails according to wsBehaviors. */
+  class ScriptedWebSocket extends EventTarget {
+    public binaryType = "blob"
+
+    public readyState = 0
+
+    constructor(_url: string, _protocols?: string | string[]) {
+      super()
+      wsCount += 1
+      const behavior = wsBehaviors.shift() ?? "fail"
+      globalThis.setTimeout(() => {
+        if (behavior === "open") {
+          this.readyState = 1
+          this.dispatchEvent(new Event("open"))
+        } else {
+          this.readyState = 3
+          this.dispatchEvent(new Event("error"))
+          this.dispatchEvent(new CloseEvent("close"))
+        }
+      }, 0)
+    }
+
+    public close(): void {
+      this.readyState = 3
+    }
+
+    public send(_data: unknown): void {
+      // No-op: these tests don't assert on sent data
+    }
+  }
+
+  const routeFetch = (
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ): Promise<Response> => {
+    const url = input instanceof Request ? input.url : input.toString()
+    if (url.includes("_stcore/stream/http/connect")) {
+      httpConnectCount += 1
+      return Promise.resolve(createSuccessResponse({ connectionId: "conn-1" }))
+    }
+    if (url.includes("_stcore/stream/http/poll")) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError"))
+        )
+      })
+    }
+    if (url.includes("_stcore/host-config")) {
+      return Promise.resolve(createSuccessResponse(hostConfig))
+    }
+    return Promise.resolve(createSuccessResponse(MOCK_HEALTH_RESPONSE))
+  }
+
+  const connect = (): Args => {
+    const args = createMockArgs()
+    client = new WebsocketConnection(args)
+    return args
+  }
+
+  beforeEach(() => {
+    window.sessionStorage.clear()
+    wsBehaviors = []
+    wsCount = 0
+    httpConnectCount = 0
+    hostConfig = { ...MOCK_HOST_CONFIG_RESPONSE }
+
+    originalWebSocket = globalThis.WebSocket
+    globalThis.WebSocket = ScriptedWebSocket as unknown as typeof WebSocket
+    originalFetch = globalThis.fetch
+    globalThis.fetch = vi.fn(routeFetch) as typeof fetch
+  })
+
+  afterEach(() => {
+    client?.disconnect()
+    client = undefined
+    globalThis.fetch = originalFetch
+    globalThis.WebSocket = originalWebSocket
+    window.sessionStorage.clear()
+  })
+
+  it("falls back to HTTP long polling when WebSockets keep failing", async () => {
+    const args = connect()
+
+    await vi.waitFor(() =>
+      expect(args.onConnectionStateChange).toHaveBeenCalledWith(
+        ConnectionState.CONNECTED,
+        undefined
+      )
+    )
+
+    expect(wsCount).toBe(2)
+    expect(httpConnectCount).toBe(1)
+    expect(window.sessionStorage.getItem("stStreamTransport")).toBe("http")
+    expect(args.sendClientError).toHaveBeenCalledWith(
+      "Websocket connection unavailable",
+      "Falling back to HTTP long polling",
+      "Websocket Connection"
+    )
+  })
+
+  it("does not fall back after a single WebSocket failure", async () => {
+    wsBehaviors = ["fail", "open"]
+    const args = connect()
+
+    await vi.waitFor(() =>
+      expect(args.onConnectionStateChange).toHaveBeenCalledWith(
+        ConnectionState.CONNECTED,
+        undefined
+      )
+    )
+
+    expect(wsCount).toBe(2)
+    expect(httpConnectCount).toBe(0)
+    expect(window.sessionStorage.getItem("stStreamTransport")).toBeNull()
+  })
+
+  it("never falls back once a WebSocket connection has been opened", async () => {
+    wsBehaviors = ["open"]
+    const args = connect()
+    await vi.waitFor(() =>
+      expect(args.onConnectionStateChange).toHaveBeenCalledWith(
+        ConnectionState.CONNECTED,
+        undefined
+      )
+    )
+
+    // Simulate a dropped connection followed by repeated failures.
+    client?.reconnect()
+    await vi.waitFor(() => expect(wsCount).toBeGreaterThanOrEqual(4))
+
+    expect(httpConnectCount).toBe(0)
+  })
+
+  it("uses HTTP long polling right away when the server requires it", async () => {
+    hostConfig = { ...MOCK_HOST_CONFIG_RESPONSE, streamTransport: "http" }
+    const args = connect()
+
+    await vi.waitFor(() =>
+      expect(args.onConnectionStateChange).toHaveBeenCalledWith(
+        ConnectionState.CONNECTED,
+        undefined
+      )
+    )
+
+    expect(wsCount).toBe(0)
+    expect(httpConnectCount).toBe(1)
+  })
+
+  it("uses HTTP long polling right away when this tab fell back before", async () => {
+    window.sessionStorage.setItem("stStreamTransport", "http")
+    const args = connect()
+
+    await vi.waitFor(() =>
+      expect(args.onConnectionStateChange).toHaveBeenCalledWith(
+        ConnectionState.CONNECTED,
+        undefined
+      )
+    )
+
+    expect(wsCount).toBe(0)
+    expect(httpConnectCount).toBe(1)
+  })
+
+  it("never falls back when the server requires WebSockets", async () => {
+    window.sessionStorage.setItem("stStreamTransport", "http")
+    hostConfig = { ...MOCK_HOST_CONFIG_RESPONSE, streamTransport: "websocket" }
+    connect()
+
+    await vi.waitFor(() => expect(wsCount).toBeGreaterThanOrEqual(3))
+
+    expect(httpConnectCount).toBe(0)
+    expect(window.sessionStorage.getItem("stStreamTransport")).toBeNull()
+  })
+})

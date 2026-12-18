@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import suppress
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlparse
 
@@ -232,6 +233,111 @@ def _get_signed_cookie_with_chunks(
     return get_cookie_with_chunks(get_single_cookie, cookie_name)
 
 
+class BackMsgDispatchResult(Enum):
+    """Outcome of dispatching a raw BackMsg payload to the runtime."""
+
+    CONTINUE = "continue"
+    CLOSE_CONNECTION = "close_connection"
+    RUNTIME_STOPPED = "runtime_stopped"
+
+
+def build_user_info(
+    *,
+    headers: Headers,
+    cookies: Mapping[str, str],
+    xsrf_token: str | None,
+    expose_tokens: Iterable[str],
+) -> dict[str, Any]:
+    """Build the user info dict for a new session connection.
+
+    Parses the signed auth cookie (only if the XSRF token is valid) and maps in
+    trusted user headers, which take precedence over cookie values.
+    """
+    user_info: dict[str, Any] = {}
+    if is_xsrf_enabled():
+        xsrf_cookie = cookies.get(XSRF_COOKIE_NAME)
+        origin_header = headers.get("Origin")
+
+        # Validate XSRF token before parsing auth cookie:
+        if origin_header and starlette_app_utils.validate_xsrf_token(
+            xsrf_token, xsrf_cookie
+        ):
+            try:
+                raw_auth_cookie = _get_signed_cookie_with_chunks(
+                    dict(cookies), USER_COOKIE_NAME
+                )
+                if raw_auth_cookie:
+                    user_info.update(
+                        _parse_decoded_user_cookie(raw_auth_cookie, origin_header)
+                    )
+
+                    raw_token_cookie = _get_signed_cookie_with_chunks(
+                        dict(cookies), TOKENS_COOKIE_NAME
+                    )
+                    if raw_token_cookie:
+                        all_tokens = json.loads(raw_token_cookie)
+
+                        filtered_tokens: dict[str, str] = {}
+                        for token_type in expose_tokens:
+                            token_key = f"{token_type}_token"
+                            if token_key in all_tokens:
+                                filtered_tokens[token_type] = all_tokens[token_key]
+
+                        user_info["tokens"] = filtered_tokens
+            except Exception:  # pragma: no cover - defensive
+                _LOGGER.exception("Error parsing auth cookie")
+
+    # Map in any user-configured headers. Note that these override anything
+    # coming from the auth cookie.
+    user_info.update(_gather_user_info(headers))
+    return user_info
+
+
+def dispatch_backmsg(
+    runtime: Runtime, session_id: str, data: bytes
+) -> BackMsgDispatchResult:
+    """Deserialize a raw BackMsg payload and hand it to the runtime.
+
+    Handles the developmentMode-only debug messages used in e2e tests to test
+    reconnect handling and disabling widgets.
+    """
+    back_msg = BackMsg()
+    try:
+        back_msg.ParseFromString(data)
+    except Exception as exc:
+        _LOGGER.exception("Error deserializing back message")
+        runtime.handle_backmsg_deserialization_exception(session_id, exc)
+        return BackMsgDispatchResult.CONTINUE
+
+    msg_type = back_msg.WhichOneof("type")
+    is_debug_allowed = bool(
+        config.get_option("global.developmentMode")
+        or config.get_option("global.e2eTest")
+    )
+
+    if msg_type == "debug_disconnect_websocket":
+        if is_debug_allowed:
+            return BackMsgDispatchResult.CLOSE_CONNECTION
+        _LOGGER.warning(
+            "Client tried to disconnect websocket when not in "
+            "development mode or e2e testing."
+        )
+        return BackMsgDispatchResult.CONTINUE
+
+    if msg_type == "debug_shutdown_runtime":
+        if is_debug_allowed:
+            runtime.stop()
+            return BackMsgDispatchResult.RUNTIME_STOPPED
+        _LOGGER.warning(
+            "Client tried to shut down runtime when not in "
+            "development mode or e2e testing."
+        )
+        return BackMsgDispatchResult.CONTINUE
+
+    runtime.handle_backmsg(session_id, back_msg)
+    return BackMsgDispatchResult.CONTINUE
+
+
 class StarletteClientContext(ClientContext):
     """Starlette-specific implementation of ClientContext.
 
@@ -404,47 +510,12 @@ def create_websocket_handler(runtime: Runtime) -> Any:
         session_id: str | None = None
 
         try:
-            user_info: dict[str, Any] = {}
-            if is_xsrf_enabled():
-                xsrf_cookie = websocket.cookies.get(XSRF_COOKIE_NAME)
-                origin_header = websocket.headers.get("Origin")
-
-                # Validate XSRF token before parsing auth cookie:
-                if origin_header and starlette_app_utils.validate_xsrf_token(
-                    xsrf_token, xsrf_cookie
-                ):
-                    try:
-                        raw_auth_cookie = _get_signed_cookie_with_chunks(
-                            websocket.cookies, USER_COOKIE_NAME
-                        )
-                        if raw_auth_cookie:
-                            user_info.update(
-                                _parse_decoded_user_cookie(
-                                    raw_auth_cookie, origin_header
-                                )
-                            )
-
-                            raw_token_cookie = _get_signed_cookie_with_chunks(
-                                websocket.cookies, TOKENS_COOKIE_NAME
-                            )
-                            if raw_token_cookie:
-                                all_tokens = json.loads(raw_token_cookie)
-
-                                filtered_tokens: dict[str, str] = {}
-                                for token_type in expose_tokens:
-                                    token_key = f"{token_type}_token"
-                                    if token_key in all_tokens:
-                                        filtered_tokens[token_type] = all_tokens[
-                                            token_key
-                                        ]
-
-                                user_info["tokens"] = filtered_tokens
-                    except Exception:  # pragma: no cover - defensive
-                        _LOGGER.exception("Error parsing auth cookie for websocket")
-
-            # Map in any user-configured headers. Note that these override anything
-            # coming from the auth cookie.
-            user_info.update(_gather_user_info(websocket.headers))
+            user_info = build_user_info(
+                headers=websocket.headers,
+                cookies=websocket.cookies,
+                xsrf_token=xsrf_token,
+                expose_tokens=expose_tokens,
+            )
 
             session_id = runtime.connect_session(
                 client=client,
@@ -468,46 +539,12 @@ def create_websocket_handler(runtime: Runtime) -> Any:
                         "Expected binary protobufs."
                     )
 
-                back_msg = BackMsg()
-                try:
-                    back_msg.ParseFromString(data)
-                except Exception as exc:
-                    _LOGGER.exception("Error deserializing back message")
-                    if session_id is not None:
-                        runtime.handle_backmsg_deserialization_exception(
-                            session_id, exc
-                        )
-                    continue
-
-                msg_type = back_msg.WhichOneof("type")
-
-                # "debug_disconnect_websocket" and "debug_shutdown_runtime" are
-                # special developmentMode-only messages used in e2e tests to test
-                # reconnect handling and disabling widgets.
-                if msg_type == "debug_disconnect_websocket":
-                    if config.get_option("global.developmentMode") or config.get_option(
-                        "global.e2eTest"
-                    ):
-                        await websocket.close()
-                        break
-                    _LOGGER.warning(
-                        "Client tried to disconnect websocket when not in "
-                        "development mode or e2e testing."
-                    )
-                    continue
-                if msg_type == "debug_shutdown_runtime":
-                    if config.get_option("global.developmentMode") or config.get_option(
-                        "global.e2eTest"
-                    ):
-                        runtime.stop()
-                        break
-                    _LOGGER.warning(
-                        "Client tried to shut down runtime when not in "
-                        "development mode or e2e testing."
-                    )
-                    continue
-
-                runtime.handle_backmsg(session_id, back_msg)
+                result = dispatch_backmsg(runtime, session_id, data)
+                if result == BackMsgDispatchResult.CLOSE_CONNECTION:
+                    await websocket.close()
+                    break
+                if result == BackMsgDispatchResult.RUNTIME_STOPPED:
+                    break
 
         except WebSocketDisconnect:
             # The websocket was closed by the client,

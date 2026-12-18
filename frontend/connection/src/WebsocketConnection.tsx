@@ -18,15 +18,20 @@ import { getLogger } from "loglevel"
 
 import { BackMsg, ForwardMsg, IBackMsg } from "@streamlit/protobuf"
 import {
+  buildHttpUri,
   getCookie,
   isNullOrUndefined,
   notNullOrUndefined,
+  StreamTransportSetting,
 } from "@streamlit/utils"
 
 import { ConnectionState } from "./ConnectionState"
 import {
+  HTTP_STREAM_PATH,
   PING_MAXIMUM_RETRY_PERIOD_MS,
   PING_MINIMUM_RETRY_PERIOD_MS,
+  STREAM_TRANSPORT_STORAGE_KEY,
+  WEBSOCKET_FALLBACK_ERROR_THRESHOLD,
   WEBSOCKET_STREAM_PATH,
   WEBSOCKET_TIMEOUT_MS,
 } from "./constants"
@@ -36,6 +41,7 @@ import {
   PingCancelledError,
 } from "./DoInitPings"
 import { ForwardMsgCache } from "./ForwardMessageCache"
+import { HttpStreamSocket, StreamSocket } from "./HttpStreamSocket"
 import {
   ErrorDetails,
   Event,
@@ -117,6 +123,41 @@ export interface Args {
 
 interface MessageQueue {
   [index: number]: ForwardMsg
+}
+
+/**
+ * Placeholder sent instead of an auth token when none is available.
+ */
+const PLACEHOLDER_AUTH_TOKEN = "PLACEHOLDER_AUTH_TOKEN"
+
+/**
+ * Read the transport this tab previously fell back to, if any.
+ */
+function readStoredTransport(): "websocket" | "http" {
+  try {
+    return globalThis.sessionStorage?.getItem(STREAM_TRANSPORT_STORAGE_KEY) ===
+      "http"
+      ? "http"
+      : "websocket"
+  } catch {
+    // sessionStorage can throw, e.g. in sandboxed iframes.
+    return "websocket"
+  }
+}
+
+/**
+ * Remember (or forget) that this tab fell back to HTTP long polling.
+ */
+function storeTransport(transport: "websocket" | "http"): void {
+  try {
+    if (transport === "http") {
+      globalThis.sessionStorage?.setItem(STREAM_TRANSPORT_STORAGE_KEY, "http")
+    } else {
+      globalThis.sessionStorage?.removeItem(STREAM_TRANSPORT_STORAGE_KEY)
+    }
+  } catch {
+    // sessionStorage can throw, e.g. in sandboxed iframes.
+  }
 }
 
 const LOG = getLogger("WebsocketConnection")
@@ -207,9 +248,32 @@ export class WebsocketConnection {
   private state = ConnectionState.INITIAL
 
   /**
-   * The WebSocket object we're connecting with.
+   * The socket we're connecting with: a browser WebSocket or, as a fallback
+   * for environments that block WebSockets, an HttpStreamSocket.
    */
-  private websocket?: WebSocket
+  private websocket?: StreamSocket
+
+  /**
+   * The transport setting received from the server's host config.
+   */
+  private transportSetting: StreamTransportSetting = "auto"
+
+  /**
+   * The transport used for the next connection attempt.
+   */
+  private transport: "websocket" | "http" = readStoredTransport()
+
+  /**
+   * Whether a WebSocket connection has ever been opened by this instance. If
+   * so, WebSockets work in this environment and we never fall back to HTTP.
+   */
+  private hasWebsocketOpened = false
+
+  /**
+   * Weighted count of failed WebSocket connection attempts, used to decide
+   * whether to fall back to HTTP long polling.
+   */
+  private websocketFailureCount = 0
 
   /**
    * The AsyncPingRequest returned by doInitPings.
@@ -405,7 +469,7 @@ export class WebsocketConnection {
       PING_MAXIMUM_RETRY_PERIOD_MS,
       this.args.onRetry,
       this.args.sendClientError,
-      this.args.onHostConfigResp
+      this.handleHostConfigResp
     )
     this.pingRequest = currentRequest
 
@@ -460,7 +524,7 @@ export class WebsocketConnection {
       PING_MAXIMUM_RETRY_PERIOD_MS,
       this.args.onRetry,
       this.args.sendClientError,
-      this.args.onHostConfigResp
+      this.handleHostConfigResp
     )
     this.pingRequest = currentRequest
 
@@ -509,25 +573,142 @@ export class WebsocketConnection {
     return [
       // NOTE: We have to set the auth token to some arbitrary placeholder if
       // not provided since the empty string is an invalid protocol option.
-      hostAuthToken ?? xsrfCookie ?? "PLACEHOLDER_AUTH_TOKEN",
+      hostAuthToken ?? xsrfCookie ?? PLACEHOLDER_AUTH_TOKEN,
       ...(lastSessionId ? [lastSessionId] : []),
     ]
   }
 
-  private async connectToWebSocket(): Promise<void> {
-    const uri = buildWsUri(
-      this.args.baseUriPartsList[this.uriIndex],
-      WEBSOCKET_STREAM_PATH
-    )
+  /**
+   * Wraps the host config callback to pick up the server's stream transport
+   * setting before connecting.
+   */
+  private readonly handleHostConfigResp = (
+    resp: IHostConfigProperties
+  ): void => {
+    const setting = resp.streamTransport ?? "auto"
+    this.transportSetting = setting
+    if (setting === "http") {
+      this.transport = "http"
+    } else if (setting === "websocket") {
+      this.transport = "websocket"
+      storeTransport("websocket")
+    }
+    this.args.onHostConfigResp(resp)
+  }
 
+  /**
+   * Record a failed WebSocket connection attempt and switch to HTTP long
+   * polling if WebSockets don't seem to work in this environment.
+   */
+  private recordWebsocketFailure(reason: "error" | "timeout"): void {
+    if (
+      this.transport !== "websocket" ||
+      this.transportSetting !== "auto" ||
+      this.hasWebsocketOpened
+    ) {
+      return
+    }
+
+    this.websocketFailureCount +=
+      reason === "timeout" ? WEBSOCKET_FALLBACK_ERROR_THRESHOLD : 1
+
+    if (this.websocketFailureCount >= WEBSOCKET_FALLBACK_ERROR_THRESHOLD) {
+      LOG.warn(
+        "WebSocket connection could not be established. Falling back to HTTP long polling."
+      )
+      this.args.sendClientError(
+        "Websocket connection unavailable",
+        "Falling back to HTTP long polling",
+        "Websocket Connection"
+      )
+      this.transport = "http"
+      storeTransport("http")
+    }
+  }
+
+  private async connectToWebSocket(): Promise<void> {
     if (notNullOrUndefined(this.websocket)) {
       // This should never happen. We set the websocket to null in both FSM
       // nodes that lead to this one.
       throw new Error("Websocket already exists")
     }
 
-    LOG.info("creating WebSocket")
+    const baseUri = this.args.baseUriPartsList[this.uriIndex]
+    const transport = this.transport
+    let uri: string
+    let localWebsocket: StreamSocket
 
+    if (transport === "http") {
+      LOG.info("creating HttpStreamSocket")
+      const [authToken, lastSessionId] = await this.getSessionTokens()
+      uri = buildHttpUri(baseUri, HTTP_STREAM_PATH)
+      localWebsocket = new HttpStreamSocket({
+        baseUri,
+        xsrfToken:
+          authToken === PLACEHOLDER_AUTH_TOKEN ? undefined : authToken,
+        lastSessionId,
+      })
+    } else {
+      LOG.info("creating WebSocket")
+      uri = buildWsUri(baseUri, WEBSOCKET_STREAM_PATH)
+      localWebsocket = await this.createWebSocket(uri)
+    }
+
+    this.websocket = localWebsocket
+    this.setConnectionTimeout(uri)
+
+    const checkWebsocket = (): boolean => localWebsocket === this.websocket
+
+    localWebsocket.addEventListener("message", (event: MessageEvent) => {
+      if (checkWebsocket()) {
+        this.handleMessage(event.data).catch(reason => {
+          const err = `Failed to process a Websocket message. ${reason}`
+          LOG.error(err)
+          this.stepFsm("FATAL_ERROR", err)
+        })
+      }
+    })
+
+    localWebsocket.addEventListener("open", () => {
+      if (checkWebsocket()) {
+        LOG.info(`${transport} stream onopen`)
+        if (transport === "websocket") {
+          this.hasWebsocketOpened = true
+        }
+        this.stepFsm("CONNECTION_SUCCEEDED")
+      }
+    })
+
+    localWebsocket.addEventListener("close", () => {
+      if (checkWebsocket()) {
+        LOG.warn(`${transport} stream onclose`)
+        if (this.state === ConnectionState.CONNECTING) {
+          this.recordWebsocketFailure("error")
+        }
+        this.closeConnection()
+        this.stepFsm("CONNECTION_CLOSED")
+      }
+    })
+
+    localWebsocket.addEventListener("error", (event: unknown) => {
+      if (checkWebsocket()) {
+        LOG.error(`Client Error: ${transport} stream onerror`)
+        this.args.sendClientError(
+          "Websocket connection onerror triggered",
+          // eslint-disable-next-line @typescript-eslint/restrict-template-expressions -- TODO: Fix this
+          `Error: ${event}`,
+          "Websocket Connection"
+        )
+        if (this.state === ConnectionState.CONNECTING) {
+          this.recordWebsocketFailure("error")
+        }
+        this.closeConnection()
+        this.stepFsm("CONNECTION_ERROR")
+      }
+    })
+  }
+
+  private async createWebSocket(uri: string): Promise<WebSocket> {
     // NOTE: We repurpose the Sec-WebSocket-Protocol header (set via the second
     // parameter to the WebSocket constructor) here in a slightly unfortunate
     // but necessary way. The browser WebSocket API doesn't allow us to set
@@ -541,52 +722,9 @@ export class WebsocketConnection {
     // respond with a selected subprotocol to use. We don't want that reply to
     // contain sensitive data, so we just hard-code it to "streamlit".
     const sessionTokens = await this.getSessionTokens()
-    this.websocket = new WebSocket(uri, ["streamlit", ...sessionTokens])
-    this.websocket.binaryType = "arraybuffer"
-
-    this.setConnectionTimeout(uri)
-
-    const localWebsocket = this.websocket
-    const checkWebsocket = (): boolean => localWebsocket === this.websocket
-
-    this.websocket.addEventListener("message", (event: MessageEvent) => {
-      if (checkWebsocket()) {
-        this.handleMessage(event.data).catch(reason => {
-          const err = `Failed to process a Websocket message. ${reason}`
-          LOG.error(err)
-          this.stepFsm("FATAL_ERROR", err)
-        })
-      }
-    })
-
-    this.websocket.addEventListener("open", () => {
-      if (checkWebsocket()) {
-        LOG.info("WebSocket onopen")
-        this.stepFsm("CONNECTION_SUCCEEDED")
-      }
-    })
-
-    this.websocket.addEventListener("close", () => {
-      if (checkWebsocket()) {
-        LOG.warn("WebSocket onclose")
-        this.closeConnection()
-        this.stepFsm("CONNECTION_CLOSED")
-      }
-    })
-
-    this.websocket.addEventListener("error", (event: unknown) => {
-      if (checkWebsocket()) {
-        LOG.error("Client Error: WebSocket onerror")
-        this.args.sendClientError(
-          "Websocket connection onerror triggered",
-          // eslint-disable-next-line @typescript-eslint/restrict-template-expressions -- TODO: Fix this
-          `Error: ${event}`,
-          "Websocket Connection"
-        )
-        this.closeConnection()
-        this.stepFsm("CONNECTION_ERROR")
-      }
-    })
+    const websocket = new WebSocket(uri, ["streamlit", ...sessionTokens])
+    websocket.binaryType = "arraybuffer"
+    return websocket
   }
 
   private setConnectionTimeout(uri: string): void {
@@ -626,6 +764,7 @@ export class WebsocketConnection {
           `${uri} timed out`,
           "Websocket Connection"
         )
+        this.recordWebsocketFailure("timeout")
         this.closeConnection()
         this.stepFsm("CONNECTION_TIMED_OUT")
       }

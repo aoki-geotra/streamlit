@@ -78,7 +78,18 @@ export type AppConfig = {
    * from being shown to the user, sends error info to host via postMessage
    */
   blockErrorDialogs?: boolean
+  /**
+   * The transport used for the client-server message stream:
+   * - "auto": Try WebSocket first and fall back to HTTP long polling if the
+   *   WebSocket connection can't be established.
+   * - "websocket": Only use WebSocket.
+   * - "http": Always use HTTP long polling.
+   * If undefined, "auto" is used.
+   */
+  streamTransport?: StreamTransportSetting
 }
+
+export type StreamTransportSetting = "auto" | "websocket" | "http"
 
 /**
  * Metrics configuration options that control where and how metrics are sent.

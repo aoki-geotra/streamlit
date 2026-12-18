@@ -789,6 +789,7 @@ class ConfigTest(unittest.TestCase):
                 "server.enableStaticServing",
                 "server.enableWebsocketCompression",
                 "server.websocketPingInterval",
+                "server.streamTransport",
                 "server.enableXsrfProtection",
                 "server.fileWatcherType",
                 "server.folderWatchBlacklist",

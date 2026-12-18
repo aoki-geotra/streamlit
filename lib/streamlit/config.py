@@ -1040,6 +1040,32 @@ _create_option(
 )
 
 _create_option(
+    "server.streamTransport",
+    description="""
+        The transport used for the client-server message stream.
+
+        Streamlit uses a WebSocket connection by default. Some proxies,
+        firewalls, and hosting platforms block WebSocket connections. In those
+        environments, Streamlit can fall back to HTTP long polling, which only
+        requires regular HTTP requests.
+
+        Allowed values:
+        - "auto"      : Try a WebSocket connection first. If the browser can't
+                        establish a WebSocket connection, fall back to HTTP
+                        long polling.
+        - "websocket" : Only use WebSocket connections. HTTP long polling
+                        endpoints are disabled.
+        - "http"      : Always use HTTP long polling.
+
+        HTTP long polling has higher latency and overhead than WebSocket
+        connections. When running multiple replicas behind a load balancer,
+        session affinity (sticky sessions) is required.
+    """,
+    default_val="auto",
+    type_=str,
+)
+
+_create_option(
     "server.enableStaticServing",
     description="""
         Enable serving files from a `static` directory in the running app's

@@ -39,6 +39,7 @@ from streamlit.web.server.server_util import (
 )
 from streamlit.web.server.starlette import starlette_app_utils
 from streamlit.web.server.starlette.starlette_app_utils import validate_xsrf_token
+from streamlit.web.server.starlette.starlette_http_stream import get_stream_transport
 from streamlit.web.server.starlette.starlette_server_config import (
     MAX_APP_STATIC_FILE_SIZE,
     XSRF_COOKIE_NAME,
@@ -470,6 +471,7 @@ def create_host_config_routes(base_url: str | None) -> list[BaseRoute]:
                 "metricsUrl": "",
                 "blockErrorDialogs": False,
                 "resourceCrossOriginMode": None,
+                "streamTransport": get_stream_transport(),
             }
         )
         await _set_cors_headers(request, response)

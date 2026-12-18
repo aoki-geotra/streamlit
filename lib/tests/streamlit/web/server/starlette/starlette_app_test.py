@@ -814,6 +814,36 @@ def test_host_config_excludes_localhost_when_not_dev(tmp_path: Path) -> None:
     monkeypatch.undo()
 
 
+@pytest.mark.parametrize(
+    ("transport", "expect_http_routes"),
+    [("auto", True), ("http", True), ("websocket", False)],
+)
+def test_stream_transport_controls_http_stream_routes(
+    tmp_path: Path, transport: str, expect_http_routes: bool
+) -> None:
+    """HTTP stream routes exist unless the transport is websocket-only."""
+    component_dir = tmp_path / "component"
+    component_dir.mkdir()
+    (component_dir / "index.html").write_text("component")
+
+    with patch_config_options(
+        {"server.streamTransport": transport, "global.developmentMode": True}
+    ):
+        runtime = _DummyRuntime(component_dir)
+        client = TestClient(create_starlette_app(runtime))
+
+        host_config = client.get("/_stcore/host-config").json()
+        response = client.post("/_stcore/stream/http/connect")
+
+    assert host_config["streamTransport"] == transport
+    if expect_http_routes:
+        assert response.status_code == HTTPStatus.OK
+        assert "connectionId" in response.json()
+    else:
+        assert response.status_code != HTTPStatus.OK
+        assert runtime.last_user_info is None
+
+
 @patch_config_options({"global.developmentMode": True})
 def test_host_config_includes_localhost_in_dev(tmp_path: Path) -> None:
     """Test that localhost is included in allowed origins in development mode."""

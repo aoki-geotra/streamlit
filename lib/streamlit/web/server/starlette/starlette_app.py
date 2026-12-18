@@ -31,6 +31,10 @@ from streamlit.web.server.starlette.starlette_auth_routes import create_auth_rou
 from streamlit.web.server.starlette.starlette_gzip_middleware import (
     SelectiveGZipMiddleware,
 )
+from streamlit.web.server.starlette.starlette_http_stream import (
+    create_http_stream_routes,
+    get_stream_transport,
+)
 from streamlit.web.server.starlette.starlette_path_security_middleware import (
     PathSecurityMiddleware,
 )
@@ -135,6 +139,11 @@ def create_streamlit_routes(runtime: Runtime) -> list[BaseRoute]:
 
     # Add WebSocket route:
     routes.extend(create_websocket_routes(runtime, base_url))
+
+    # Add HTTP long-polling stream routes (fallback for environments where
+    # WebSocket connections are blocked):
+    if get_stream_transport() != "websocket":
+        routes.extend(create_http_stream_routes(runtime, base_url))
 
     # Add auth routes:
     routes.extend(create_auth_routes(base_url))

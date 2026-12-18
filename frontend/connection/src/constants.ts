@@ -27,6 +27,43 @@ export const CORS_ERROR_MESSAGE_DOCUMENTATION_LINK =
 export const WEBSOCKET_STREAM_PATH = "_stcore/stream"
 
 /**
+ * The base path of the server's HTTP long-polling stream endpoints. These are
+ * used as a fallback when WebSocket connections are blocked.
+ */
+export const HTTP_STREAM_PATH = "_stcore/stream/http"
+
+/**
+ * Client-side timeout for a single long-poll request, in millis. The server
+ * holds poll requests for ~25s, so this must be comfortably larger.
+ */
+export const HTTP_POLL_TIMEOUT_MS = 40 * 1000
+
+/**
+ * Number of consecutive failed poll requests after which the HTTP stream
+ * connection is considered broken.
+ */
+export const HTTP_MAX_CONSECUTIVE_POLL_FAILURES = 3
+
+/**
+ * Base delay between retries of a failed poll request, in millis.
+ */
+export const HTTP_POLL_RETRY_DELAY_MS = 500
+
+/**
+ * Number of failed WebSocket connection attempts (without ever having
+ * connected) after which we fall back to HTTP long polling. A connection
+ * timeout counts as reaching this threshold immediately, since timeouts are
+ * typical for proxies that silently drop WebSocket upgrades.
+ */
+export const WEBSOCKET_FALLBACK_ERROR_THRESHOLD = 2
+
+/**
+ * sessionStorage key used to remember that this tab fell back to HTTP long
+ * polling, so that reloads don't have to wait for the WebSocket to fail again.
+ */
+export const STREAM_TRANSPORT_STORAGE_KEY = "stStreamTransport"
+
+/**
  * The path where we should ping (via HTTP) to see if the server is up.
  */
 export const SERVER_PING_PATH = "_stcore/health"
